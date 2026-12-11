@@ -1,0 +1,141 @@
+
+name: Persian Leonida Update Monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check LARP and VODKA releases
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+
+          STATE_FILE="monitor-state.json"
+
+          if [ ! -f "$STATE_FILE" ]; then
+            echo '{}' > "$STATE_FILE"
+          fi
+
+          check_release() {
+            local repo="$1"
+
+            echo "Checking $repo ..."
+
+            local response
+            response=$(curl -fsS \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$repo/releases?per_page=100") || {
+                echo "Could not fetch releases for $repo"
+                return 0
+              }
+
+            local release
+            release=$(echo "$response" | jq -c '
+              [.[] | select(.draft == false)]
+              | sort_by(.published_at // .created_at)
+              | last // empty
+            ')
+
+            if [ -z "$release" ] || [ "$release" = "null" ]; then
+              echo "No releases found for $repo"
+              return 0
+            fi
+
+            local tag
+            tag=$(echo "$release" | jq -r '.tag_name')
+
+            local title
+            title=$(echo "$release" | jq -r '.name // .tag_name')
+
+            local prerelease
+            prerelease=$(echo "$release" | jq -r '.prerelease')
+
+            local old_tag
+            old_tag=$(jq -r --arg repo "$repo" '.[$repo] // ""' "$STATE_FILE")
+
+            if [ "$tag" = "$old_tag" ]; then
+              echo "No new release for $repo"
+              return 0
+            fi
+
+            if [ -z "$old_tag" ]; then
+              echo "First run: saving current version of $repo"
+            else
+              local project
+              if [ "$repo" = "larpcity/larp" ]; then
+                project="LARP"
+              else
+                project="VODKA"
+              fi
+
+              local type_text=""
+              if [ "$prerelease" = "true" ]; then
+                type_text=" (Pre-release)"
+              fi
+
+              local message
+              message="🚀 آپدیت جدید $project منتشر شد!
+
+          📦 نسخه: $tag
+          📝 عنوان: $title$type_text
+
+          ❤️ @PersianLeonida"
+
+              echo "Sending Telegram notification..."
+
+              if ! curl -fsS \
+                -X POST \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+                --data-urlencode "text=${message}" \
+                | jq -e '.ok == true' > /dev/null; then
+                  echo "Telegram notification failed for $repo"
+                  return 0
+              fi
+            fi
+
+            local tmp
+            tmp=$(mktemp)
+
+            jq --arg repo "$repo" --arg tag "$tag" \
+              '. + {($repo): $tag}' "$STATE_FILE" > "$tmp"
+
+            mv "$tmp" "$STATE_FILE"
+
+            echo "Saved $repo version: $tag"
+          }
+
+          check_release "larpcity/larp"
+          check_release "skuza-oss/vodka"
+
+      - name: Save monitoring state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add monitor-state.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update monitored release versions"
+            git push
+          else
+            echo "No state changes."
+          fi
