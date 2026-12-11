@@ -15,17 +15,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        uses: actions/checkout@v5
 
-      - name: Check LARP and VODKA releases
+      - name: Check LARP and VODKA
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -u
+          set -e
 
           STATE_FILE="monitor-state.json"
 
@@ -35,19 +33,22 @@ jobs:
 
           check_release() {
             local repo="$1"
+            local project="$2"
 
-            echo "Checking $repo ..."
+            echo "Checking $project..."
 
             local response
-            response=$(curl -fsS \
+
+            if ! response=$(curl -fsS \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$repo/releases?per_page=100") || {
-                echo "Could not fetch releases for $repo"
-                return 0
-              }
+              "https://api.github.com/repos/${repo}/releases?per_page=100"); then
+              echo "ERROR: Could not fetch $project releases"
+              return 0
+            fi
 
             local release
+
             release=$(echo "$response" | jq -c '
               [.[] | select(.draft == false)]
               | sort_by(.published_at // .created_at)
@@ -55,7 +56,7 @@ jobs:
             ')
 
             if [ -z "$release" ] || [ "$release" = "null" ]; then
-              echo "No releases found for $repo"
+              echo "No releases found for $project"
               return 0
             fi
 
@@ -72,44 +73,51 @@ jobs:
             old_tag=$(jq -r --arg repo "$repo" '.[$repo] // ""' "$STATE_FILE")
 
             if [ "$tag" = "$old_tag" ]; then
-              echo "No new release for $repo"
+              echo "$project is up to date: $tag"
               return 0
             fi
 
+            local type_text=""
+            if [ "$prerelease" = "true" ]; then
+              type_text=" (Pre-release)"
+            fi
+
+            local message
+
             if [ -z "$old_tag" ]; then
-              echo "First run: saving current version of $repo"
+              message="🔔 مانیتور Persian Leonida فعال شد!
+
+          📦 $project
+          🏷 نسخه فعلی: $tag
+          📝 عنوان: $title$type_text
+
+          ❤️ @PersianLeonida"
             else
-              local project
-              if [ "$repo" = "larpcity/larp" ]; then
-                project="LARP"
-              else
-                project="VODKA"
-              fi
-
-              local type_text=""
-              if [ "$prerelease" = "true" ]; then
-                type_text=" (Pre-release)"
-              fi
-
-              local message
               message="🚀 آپدیت جدید $project منتشر شد!
 
           📦 نسخه: $tag
           📝 عنوان: $title$type_text
 
           ❤️ @PersianLeonida"
+            fi
 
-              echo "Sending Telegram notification..."
+            echo "Sending Telegram message for $project..."
 
-              if ! curl -fsS \
-                -X POST \
-                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-                --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-                --data-urlencode "text=${message}" \
-                | jq -e '.ok == true' > /dev/null; then
-                  echo "Telegram notification failed for $repo"
-                  return 0
-              fi
+            local telegram_response
+
+            if ! telegram_response=$(curl -fsS \
+              -X POST \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=${message}"); then
+              echo "ERROR: Telegram request failed for $project"
+              return 0
+            fi
+
+            if [ "$(echo "$telegram_response" | jq -r '.ok')" != "true" ]; then
+              echo "ERROR: Telegram rejected message:"
+              echo "$telegram_response" | jq .
+              return 0
             fi
 
             local tmp
@@ -120,11 +128,16 @@ jobs:
 
             mv "$tmp" "$STATE_FILE"
 
-            echo "Saved $repo version: $tag"
+            echo "Successfully reported $project: $tag"
           }
 
-          check_release "larpcity/larp"
-          check_release "skuza-oss/vodka"
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "ERROR: Telegram secrets are missing"
+            exit 1
+          fi
+
+          check_release "larpcity/larp" "LARP"
+          check_release "skuza-oss/vodka" "VODKA"
 
       - name: Save monitoring state
         run: |
